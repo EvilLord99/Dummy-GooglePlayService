@@ -1,0 +1,159 @@
+name: Build dummy package APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: "Override versionCode (leave blank to auto-use 250000000 + run_number)"
+        required: false
+        default: ""
+        type: string
+      version_name:
+        description: "Override versionName (leave blank to auto-use 25.00.<run_number>-stub)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish built APK as a GitHub Release (manual runs on main)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    outputs:
+      apk_name: ${{ steps.build.outputs.apk_name }}
+      version_code: ${{ steps.build.outputs.version_code }}
+      release_tag: ${{ steps.build.outputs.release_tag }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Decode release keystore (if configured)
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build APK
+        id: build
+        env:
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          SIGNED: ${{ steps.keystore.outputs.signed }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          DEFAULT_VC=$((250000000 + GITHUB_RUN_NUMBER))
+          DEFAULT_VN="25.00.${GITHUB_RUN_NUMBER}-stub"
+
+          VC=$(printf '%s' "${INPUT_VERSION_CODE:-}" | tr -d '[:space:]')
+          VC="${VC:-$DEFAULT_VC}"
+          if ! printf '%s' "$VC" | grep -Eq '^[1-9][0-9]*$' || [ "${#VC}" -gt 10 ] || [ "$VC" -gt 2147483647 ]; then
+            echo "::error::Invalid version_code '$VC'. Must be an integer between 1 and 2147483647."
+            exit 1
+          fi
+
+          VN=$(printf '%s' "${INPUT_VERSION_NAME:-}" | tr '\r\n' ' ' | sed -E 's/^ +//; s/ +$//')
+          VN="${VN:-$DEFAULT_VN}"
+
+          SAFE_VN=$(printf '%s' "$VN" | tr -c 'A-Za-z0-9._-' '-' | sed -E 's/-+/-/g; s/^-+//; s/-+$//')
+          SAFE_VN="${SAFE_VN:-stub}"
+          RELEASE_TAG="v${SAFE_VN}-${VC}"
+
+          echo "Building versionCode=$VC versionName=$VN (release_tag=$RELEASE_TAG)"
+          echo "version_code=$VC" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "$SIGNED" = "true" ]; then
+            export KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+            gradle --no-daemon assembleRelease "-PstubVersionCode=$VC" "-PstubVersionName=$VN"
+            cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/DummyGooglePlayService-release.apk"
+            echo "apk_path=$RUNNER_TEMP/DummyGooglePlayService-release.apk" >> "$GITHUB_OUTPUT"
+            echo "apk_name=DummyGooglePlayService-release.apk" >> "$GITHUB_OUTPUT"
+          else
+            gradle --no-daemon assembleDebug "-PstubVersionCode=$VC" "-PstubVersionName=$VN"
+            cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/DummyGooglePlayService-debug.apk"
+            echo "apk_path=$RUNNER_TEMP/DummyGooglePlayService-debug.apk" >> "$GITHUB_OUTPUT"
+            echo "apk_name=DummyGooglePlayService-debug.apk" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DummyGooglePlayService-APK
+          path: ${{ steps.build.outputs.apk_path }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: DummyGooglePlayService-APK
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.release_tag }}
+          APK_NAME: ${{ needs.build.outputs.apk_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/$APK_NAME" --clobber
+          else
+            gh release create "$TAG" "dist/$APK_NAME" \
+              --title "Dummy Google Play Services $TAG" \
+              --notes "Automated build of the dummy com.google.android.gms stub package."
+          fi
